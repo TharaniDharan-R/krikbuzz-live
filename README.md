@@ -4,159 +4,156 @@ A full-stack real-time cricket match centre built with **Java 21, Spring Boot 4,
 
 > **Demo Match ID:** `demo` · **Format:** 2 innings × 5 overs · **Simulator:** 1 ball every 2.5s (loops indefinitely with strictly increasing `seq`)
 
----
+## Live Links
+- **Frontend (Vercel):** https://krikbuzz-live-teal.vercel.app
+- **Backend (Render):** https://krikbuzz-live-backend-04du.onrender.com
+- **Health Check:** https://krikbuzz-live-backend-04du.onrender.com/api/health
+- **Architecture & Trade-offs:** See [ARCHITECTURE.md](./ARCHITECTURE.md)
 
-## Architecture Overview
-
-```text
-React (Vite + Tailwind)
-   ├── REST (Axios + JWT) ────────────────► Spring Boot Controllers
-   │                                           ├── AuthService (BCrypt + JWT, FAN/ADMIN)
-   │                                           ├── MatchService & ScoringService
-   │                                           ├── MatchWriteService (per-match ReentrantLock + atomic $inc seq)
-   │                                           ├── PredictionService (cycle-aware lock + idempotent 10/3/0 scoring)
-   │                                           ├── ChatService (5 msg/10s limiter + AI/local moderation)
-   │                                           └── AskMatchService (AI intent -> MongoDB verified stats -> answer)
-   └── Raw WebSocket (/ws?matchId=&since=) ─► MatchWebSocketHandler + MatchBroadcaster
-                                               ├── ConcurrentWebSocketSessionDecorator (slow client protection)
-                                               ├── BUFFERING -> DB Replay -> Dedup Flush -> LIVE
-                                               └── Async AiCommentaryService (@Async ai-worker pool)
-                                                          │
-                                                          ▼
-                                                    MongoDB Atlas
-```
-
-### Package Layout (`backend/src/main/java/com/krikbuzz/backend/`)
-- `auth` — Signup/Login, BCrypt hashing, JWT generation & filter, `FAN`/`ADMIN` roles.
-- `match` — `MatchDocument`, `BallDocument`, `BallCommentaryDocument`, scoring rules, lock manager, match REST APIs.
-- `simulator` — `DemoScript`, synchronized `MatchWriteService`, `@Scheduled(fixedRate = 2500)` loop, admin `/simulate` controls.
-- `realtime` — Raw WebSocket handler, handshake query parser, `ClientSessionState` replay/buffer engine, `MatchBroadcaster`.
-- `prediction` — Bucket validation (`0-5`, `6-10`, `11+`), server-side locking, idempotent settlement, leaderboard.
-- `chat` — Sliding-window rate limiter (`5 / 10s`), local moderation fallback, chat history & real-time broadcast.
-- `ai` — `AiProvider` interface, `GeminiAiProvider`, `GroqAiProvider`, `NoOpAiProvider`, async commentary, grounded Ask Match.
-- `config` — `SecurityConfig`, `AsyncConfig`, `AdminSeeder`, `MongoIndexInitializer`.
-- `exception` — `ApiException`, `ErrorResponse`, `GlobalExceptionHandler`.
+*(Note: Render's free tier may spin down after inactivity; the first request after idle takes ~30–50 seconds to wake up.)*
 
 ---
 
-## MongoDB Collections & Guaranteed Indexes
+## Feature Status
 
-Created and verified automatically on startup by `MongoIndexInitializer`:
+| Module / Requirement | Status | Notes |
+|---|---|---|
+| `GET /api/health` → `{"status":"ok"}` | ✅ Complete & Live | Verified on Render (`200 OK`) |
+| **M1** Auth, BCrypt, JWT, `FAN` / `ADMIN` RBAC | ✅ Complete & Live | Signup always assigns `FAN`; `ADMIN` seeded via env vars |
+| **M2** Live Scoreboard & Accurate Cricket Math | ✅ Complete & Live | Wides/no-balls excluded from legal balls; `RR = runs × 6 / legalBalls` |
+| Looping 2.5s Simulator (`demo`, `cycle` + monotonic `seq`) | ✅ Complete & Live | Verified cycling past `Cycle #12`, `Seq #3824+` |
+| **M3** Raw WebSocket `/ws?matchId=&since=` + Replay | ✅ Complete & Live | Buffer → DB replay → dedup flush → `LIVE` + `ConcurrentWebSocketSessionDecorator` |
+| **M4** Next-Over Predictions, Locking & Leaderboard | ✅ Complete & Live | `0-5`, `6-10`, `11+`; lock on first ball; `10 / 3 / 0` idempotent scoring |
+| **M5** Fan Chat, Rate Limiting (`429`) & Moderation (`422`) | ✅ Complete & Live | `5 msgs / 10s` sliding window + AI/local fallback filter + WS broadcast |
+| **M6** Async AI Commentary + Grounded Ask the Match | ✅ Complete & Live | `AiProvider` supports `gemini`, `groq`, and deterministic `local-fallback` |
+| Responsive Mobile-First React Dashboard | ✅ Complete & Live | Loading, empty, error states, keyboard focus rings, `aria-live` scoreboard |
+| Automated Tests (JUnit 5 + Mockito) | ✅ Passing (`16/16`) | Scoring, replay dedup, auth/JWT, prediction lock/buckets, chat, AI grounding |
+| `ARCHITECTURE.md` & `Dockerfile` & `vercel.json` | ✅ Complete | Multi-stage Java 21 Docker build + Vercel SPA rewrites |
+| Bonus: Redis Pub/Sub (multi-instance) | ⏳ Not built | Scaling design documented in `ARCHITECTURE.md` |
+| Bonus: AI innings summary / Push / PWA / Voice | ⏳ Not built | Parked until mandatory requirements complete |
 
-| Collection | Index | Type | Purpose |
-|---|---|---|---|
-| `users` | `{ email: 1 }` | **Unique** | Prevent duplicate accounts |
-| `matches` | `{ matchId: 1 }` | **Unique** | Single document per match, atomic `lastSeq` counter |
-| `balls` | `{ matchId: 1, seq: 1 }` | **Unique** | Strict monotonic sequence per match |
-| `balls` | `{ matchId: 1, cycle: 1, innings: 1, over: 1 }` | Standard | Fast over run summation for prediction settlement |
-| `ball_commentary` | `{ matchId: 1, seq: 1 }` | **Unique** | Decouples async AI writes from live ball inserts |
-| `predictions` | `{ userId: 1, matchId: 1, cycle: 1, innings: 1, over: 1 }` | **Unique** | One prediction per user per over per cycle |
-| `chat_messages` | `{ matchId: 1, createdAt: -1 }` | Standard | Fast recent chat history retrieval |
+---
+
+## Test Logins
+
+- **FAN Account (Self-Service):** Sign up directly at [`/signup`](https://krikbuzz-live-teal.vercel.app/signup) with any email/password — new registrations are **always** assigned the `FAN` role (even if the display name contains `"admin"`).
+- **ADMIN Account:** Seeded securely on startup from environment variables (`ADMIN_EMAIL`, `ADMIN_PASSWORD`, `ADMIN_NAME`) — **no real admin password is committed to this repository**.
+  - To test `ADMIN` controls locally, set your own `ADMIN_EMAIL` and `ADMIN_PASSWORD` env vars (see `.env.example`) and log in on `/login`.
+  - When logged in as `ADMIN`, `POST /api/matches/demo/simulate` controls (`Bowl +1`, `Bowl Over`, `Pause/Resume`, `New Cycle`) appear on `/matches/demo`.
 
 ---
 
 ## Exact API Contract
 
-| Method | Endpoint | Auth | Notes |
+| Method | Endpoint | Auth | Contract / Notes |
 |---|---|---|---|
-| `GET` | `/api/health` | Public | Returns `{"status":"ok"}` |
+| `GET` | `/api/health` | Public | `{"status":"ok"}` |
 | `POST` | `/api/auth/signup` | Public | `{email,password,name}` → `{token,user}` (always `FAN`) |
 | `POST` | `/api/auth/login` | Public | `{email,password}` → `{token,user}` |
 | `GET` | `/api/matches` | Public | Match list summaries |
-| `GET` | `/api/matches/:id/state` | Public | Live scoreboard & player stats |
-| `GET` | `/api/matches/:id/balls?since=<seq>` | Public | Returns `{"balls":[...]}` ordered by `seq` |
-| `WS` | `/ws?matchId=<id>&since=<seq>` | Public | Raw WebSocket; ball events contain `"type":"ball"` & integer `"seq"` |
+| `GET` | `/api/matches/:id/state` | Public | Live scoreboard & player stats snapshot |
+| `GET` | `/api/matches/:id/balls?since=<seq>` | Public | `{"balls":[...]}` ordered by ascending `seq` |
+| `WS` | `/ws?matchId=<id>&since=<seq>` | Public | Raw WebSocket; balls include `"type":"ball"` & integer `"seq"` |
 | `POST` | `/api/matches/:id/predictions` | `FAN` | `{innings,over,bucket}` (`"0-5"`, `"6-10"`, `"11+"`) |
 | `GET` | `/api/matches/:id/leaderboard` | Public | Aggregated prediction points |
 | `GET` | `/api/matches/:id/chat` | Public | Recent 50 chat messages |
-| `POST` | `/api/matches/:id/chat` | Auth | `{text}`; `429` if >5 msgs/10s, `422` if blocked |
+| `POST` | `/api/matches/:id/chat` | Auth | `{text}` (`429` rate limit, `422` blocked) |
 | `POST` | `/api/matches/:id/ask` | Auth | `{question}` → `{"answer":"..."}` |
-| `POST` | `/api/matches/:id/simulate` | `ADMIN` | `{action: "tick"|"pause"|"resume"|"restart", count: 1}` |
+| `POST` | `/api/matches/:id/simulate` | `ADMIN` | `{action:"tick"\|"pause"\|"resume"\|"restart", count:1}` |
+
+---
+
+## MongoDB Collections & Indexes
+
+Guaranteed automatically on startup by `MongoIndexInitializer` (`auto-index-creation: false` prevents startup crashes on pre-existing Atlas index names):
+
+- `users`: Unique index on `email`
+- `matches`: Unique index on `matchId`
+- `balls`: Unique compound index on `(matchId, seq)` + index on `(matchId, cycle, innings, over)`
+- `ball_commentary`: Unique compound index on `(matchId, seq)`
+- `predictions`: Unique compound index on `(userId, matchId, cycle, innings, over)` + index on `(matchId, settled)`
+- `chat_messages`: Index on `(matchId, createdAt DESC)`
 
 ---
 
 ## Local Development Setup
 
-### Environment Variables (never commit secrets!)
-Copy `.env.example` values into your terminal session (or Render/Railway dashboard in production):
+See [`.env.example`](./.env.example) for every supported backend and frontend variable. **Never commit real `.env` files, passwords, or API keys.**
 
-```powershell
-# Required
-$env:MONGODB_URI="mongodb+srv://<USER>:<PASS>@<CLUSTER>.mongodb.net/krikbuzz?retryWrites=true&w=majority"
-$env:JWT_SECRET="replace-with-a-random-string-at-least-32-characters-long"
-
-# Admin Seeding
-$env:ADMIN_EMAIL="admin@krikbuzz.local"
-$env:ADMIN_PASSWORD="StrongAdminPassword123!"
-$env:ADMIN_NAME="Krikbuzz Admin"
-
-# Optional AI (defaults to local-fallback when provider=none)
-$env:AI_PROVIDER="gemini" # or "groq" or "none"
-$env:GEMINI_API_KEY="your-gemini-key"
-# or:
-# $env:AI_PROVIDER="groq"
-# $env:GROQ_API_KEY="your-groq-key"
-```
-
-### Run Backend
+### 1. Backend (Java 21 + Spring Boot 4 + Maven Wrapper)
 ```powershell
 cd d:\Krikbuzz\backend
+$env:MONGODB_URI="mongodb+srv://<USER>:<PASS>@<CLUSTER>.mongodb.net/krikbuzz?retryWrites=true&w=majority"
+$env:JWT_SECRET="replace-with-a-random-string-at-least-32-characters-long"
+$env:ADMIN_EMAIL="admin@krikbuzz.local"
+$env:ADMIN_PASSWORD="YourLocalAdminPassword123!"
+$env:ADMIN_NAME="Match Admin"
+# Optional AI provider (defaults to local-fallback when set to none):
+$env:AI_PROVIDER="none"   # or "gemini" / "groq"
+# $env:GEMINI_API_KEY="your-key"
+# $env:GROQ_API_KEY="your-key"
 .\mvnw.cmd spring-boot:run
 ```
 
-### Run Backend Unit Tests
+### 2. Backend Unit Tests
 ```powershell
 cd d:\Krikbuzz\backend
 .\mvnw.cmd test -Dtest="!BackendApplicationTests"
 ```
+Latest run: **`16 tests run, 0 failures, 0 errors` (`BUILD SUCCESS`)**.
 
-### Run Frontend
+### 3. Frontend (React 18 + Vite 6 + Tailwind CSS)
 ```powershell
 cd d:\Krikbuzz\frontend
 npm install
 npm run dev
 ```
-Open `http://localhost:5173`. Vite proxies `/api` and `/ws` to `http://localhost:8080`.
+Open `http://localhost:5173`. Vite proxies `/api` and `/ws` directly to `http://localhost:8080`.
 
 ---
 
-## Deployment Checklist
-
-1. **MongoDB Atlas**
-   - Create cluster & DB user, allow network access (`0.0.0.0/0` for Render/Railway).
-   - Copy connection string into `MONGODB_URI`.
-2. **Backend (Render / Railway)**
-   - Root directory: `backend`
-   - Build command: `./mvnw clean package -DskipTests`
-   - Start command: `java -jar target/backend-0.0.1-SNAPSHOT.jar`
-   - Set env vars: `MONGODB_URI`, `JWT_SECRET`, `ADMIN_EMAIL`, `ADMIN_PASSWORD`, `CORS_ALLOWED_ORIGINS=<your-frontend-url>`, `AI_PROVIDER`, `GEMINI_API_KEY` (or `GROQ_API_KEY`).
-3. **Frontend (Vercel / Netlify)**
-   - Root directory: `frontend`
-   - Build command: `npm run build`, output: `dist`
-   - Env vars:
-     - `VITE_API_BASE_URL=https://<your-backend-domain>`
-     - `VITE_WS_BASE_URL=wss://<your-backend-domain>`
+## Deployment Summary
+- **Database:** MongoDB Atlas (M0 free tier, `retryWrites=true&w=majority`, Network Access `0.0.0.0/0`).
+- **Backend (Render — Docker):** Root dir `backend`, builds with [backend/Dockerfile](./backend/Dockerfile). Set `MONGODB_URI`, `JWT_SECRET`, `ADMIN_EMAIL`, `ADMIN_PASSWORD`, `CORS_ALLOWED_ORIGINS`, `AI_PROVIDER` (+ optional LLM key).
+- **Frontend (Vercel — Vite):** Root dir `frontend`, SPA rewrites via [frontend/vercel.json](./frontend/vercel.json). Set `VITE_API_BASE_URL` (`https://...`) and `VITE_WS_BASE_URL` (`wss://...`).
 
 ---
 
-## Technical Evaluation Prep (Key Interview Questions)
+## AI Usage Log
 
-1. **How does WebSocket replay prevent lost or duplicate balls?**
-   - Client connects to `/ws?matchId=demo&since=10` **after** loading REST state.
-   - Server registers the session in `BUFFERING` mode **before** reading MongoDB.
-   - Live balls arriving during DB replay are queued in memory.
-   - DB balls (`seq > since`) are sent ascending, then the buffer drains **under `synchronized (state)`**, dropping any `seq <= lastSentSeq`, and flips to `LIVE`.
-   - Frontend also guards with `lastSeqRef` + `seenSeqsRef`.
-2. **Why `seq` and `cycle` are separate?**
-   - Because the demo match loops forever: `cycle` tracks match rounds (`1, 2, 3...`) so predictions and scoreboard stats reset per match, while `seq` increments atomically forever (`$inc: { lastSeq: 1 }`) so WebSocket replay never collides.
-3. **How does prediction locking stay race-free?**
-   - `MatchWriteService` and `PredictionService` share the same fair per-match `ReentrantLock`. A prediction cannot slip in after ball 1 of that over is written, and the unique index `(userId, matchId, cycle, innings, over)` blocks duplicate submissions even across concurrent requests.
-4. **How do we prevent AI hallucinations in Ask the Match?**
-   - The LLM only classifies intent (`TOP_SCORER`, `RUN_RATE`, `PLAYER_STATS`, etc.) and optionally polishes phrasing. **Java reads the exact verified stats from MongoDB** and refuses questions that are unsupported or reference unknown players.
-5. **What breaks at 100,000 concurrent fans?**
-   - Single JVM hits memory/FD limits holding 100k WebSocket sockets, and in-memory `ChatRateLimiter` / `ReentrantLock` / `matchSessions` don't share state across multiple nodes.
-   - **Scaling path:**
-     - Run multiple stateless WS/API instances behind an L7 load balancer.
-     - Publish deliveries/chat/commentary through **Redis Pub/Sub** (or Kafka) so every instance fans out to its local WS sockets.
-     - Move rate limiting to **Redis** (`ZSET`/Lua token bucket) and leader election for the simulator to a **distributed lease** (Redis/Mongo TTL lock) so only 1 node generates balls.
-     - Add read replicas / cache hot `/state` responses in Redis (short TTL) so 100k page loads don't hit MongoDB directly.
+### Runtime AI in the Application
+- Implemented behind one modular interface (`com.krikbuzz.backend.ai.AiProvider`) with pluggable implementations:
+  - `GeminiAiProvider` (`gemini-2.0-flash`, REST HTTP client with configurable timeout)
+  - `GroqAiProvider` (`llama-3.1-8b-instant`, OpenAI-compatible endpoint)
+  - `NoOpAiProvider` (deterministic local fallback so the app runs cleanly without paid keys or during provider outages)
+- **Live deployment note:** Deployed with `AI_PROVIDER=none` (fallback mode) to guarantee 24/7 uptime without exposing or exhausting personal API keys; switching to live Gemini or Groq requires only setting `AI_PROVIDER` + API key in Render.
+- **Anti-hallucination design:** For Ask the Match, Java queries verified MongoDB stats and refuses off-topic/unavailable questions (e.g., weather forecasts).
+
+### AI-Assisted Development Log
+- Used an AI coding assistant during architecture review, Spring Boot 4 migration checks (`spring.mongodb.uri`, Jackson 3 `tools.jackson.databind.ObjectMapper`), boilerplate scaffolding, unit test authoring, and deployment debugging (`IndexOptionsConflict`, `CORS_ALLOWED_ORIGINS`, `w=majorit` typo, and word-boundary regex fix in `AskMatchService`).
+- All code, architecture trade-offs, MongoDB indexes, replay buffering logic, and production verification steps were reviewed, tested, and verified live against MongoDB Atlas, Render, and Vercel.
+
+---
+
+## Package Layout
+
+```text
+backend/src/main/java/com/krikbuzz/backend/
+├── auth/        # UserDocument, Role, AuthService, JwtService, JwtAuthenticationFilter, AuthController
+├── match/       # MatchDocument, BallDocument, BallCommentaryDocument, ScoringService, MatchLockManager
+├── simulator/   # DemoScript, MatchWriteService, MatchSimulatorService
+├── realtime/    # MatchWebSocketHandler, MatchHandshakeInterceptor, ClientSessionState, MatchBroadcaster
+├── prediction/  # PredictionBucket, PredictionDocument, PredictionService, PredictionController
+├── chat/        # ChatMessageDocument, ChatRateLimiter, LocalModerationFilter, ChatService, ChatController
+├── ai/          # AiProvider, GeminiAiProvider, GroqAiProvider, NoOpAiProvider, AiCommentaryService, AskMatchService
+├── config/      # SecurityConfig, AsyncConfig, AdminSeeder, MongoIndexInitializer
+├── controller/  # HealthController
+└── exception/   # ApiException, ErrorResponse, GlobalExceptionHandler
+
+frontend/src/
+├── api/         # Axios client + auth, match, prediction, chat, AI API helpers
+├── context/     # AuthContext (JWT + user session persistence)
+├── hooks/       # useMatchSocket (state-first WS connect, replay, backoff, dedup)
+├── components/  # Navbar, Scoreboard, BallFeed, PredictionPanel, Leaderboard, FanChat, AskMatchPanel, AdminControls
+└── pages/       # HomePage, LoginPage, SignupPage, MatchPage
+```
